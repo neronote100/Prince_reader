@@ -17,16 +17,40 @@ class SnapshotLimitError(ValueError):
     """Safe category for a snapshot that cannot fit in the encrypted envelope."""
 
 
-def collection_window():
-    """A retained on-demand date must never change the daily scheduled job."""
+def collection_request():
+    """Scheduled jobs ignore every retained one-off request option."""
     request_path = ROOT / 'requests' / 'collect.json'
     if os.environ.get('GITHUB_EVENT_NAME') == 'schedule' or not request_path.exists():
-        return None
+        return {}
     if request_path.stat().st_size > 16384:
         raise ValueError('Collection request is too large')
     request_data = json.loads(request_path.read_text())
     if not isinstance(request_data, dict):
         raise ValueError('Collection request must be a JSON object')
+    return request_data
+
+
+def collection_channels(cfg, request_data):
+    """A request may narrow, never expand, the configured channel allowlist."""
+    if 'channel_ids' not in request_data:
+        return None
+    channels = request_data['channel_ids']
+    if (not isinstance(channels, list) or not channels
+            or any(not isinstance(item, str) or not item.isascii() or not item.isdecimal()
+                   for item in channels)):
+        raise ValueError('channel_ids must be a nonempty array of channel ID strings')
+    allowed = set(map(str, cfg['channel_ids']))
+    if any(channel not in allowed for channel in channels):
+        raise ValueError('Requested channels must belong to the configured allowlist')
+    if len(set(channels)) != len(channels):
+        raise ValueError('Requested channel IDs must not repeat')
+    return {**cfg, 'channel_ids': channels}
+
+
+def collection_window(request_data=None):
+    """A retained on-demand date must never change the daily scheduled job."""
+    if request_data is None:
+        request_data = collection_request()
     has_target = 'target_date' in request_data
     has_range = 'start_date' in request_data or 'end_date' in request_data
     if has_target and has_range:
@@ -84,8 +108,12 @@ def main():
         raise ValueError('DISCORD_BOT_TOKEN is required')
     # Validate the complete allowlist before any network requests.
     from discord_note import config
-    config()
-    window = collection_window()
+    cfg = config()
+    request_data = collection_request()
+    selected_cfg = collection_channels(cfg, request_data)
+    window = collection_window(request_data)
+    if selected_cfg is not None:
+        os.environ['DISCORD_CHANNEL_CONFIG'] = json.dumps(selected_cfg)
     range_options = {'since': window['since'], 'until': window['until']} if window else {}
     pages = 100 if window else 5
     summary = sync(max_pages=pages, **range_options)
